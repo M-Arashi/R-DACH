@@ -185,10 +185,10 @@ rdach_gibbs <- function(Y, n_iter = 1500, burnin = 500, nu = 4,
       L_store[s, , ]    <- L
       Omega             <- t(L) %*% diag(1/D) %*% L
       Omega_store[s, , ] <- Omega
-      ## edge selection via horseshoe shrinkage factor kappa = 1/(1 + lam2*tau2)
-      ## small kappa <=> signal present
-      kappa <- 1 / (1 + lam2 * tau2)
-      edge_freq <- edge_freq + (kappa < 0.5)
+      ## edge selection: count posterior draws where |L_jk| exceeds a small
+      ## threshold (Li-Craig-Bhadra 2019 convention).  edge_prob[j,k] is then
+      ## the posterior probability that the entry is materially non-zero.
+      edge_freq <- edge_freq + (abs(L) > 0.10)
     }
     if (verbose && t %% 200 == 0) cat("iter", t, "\n")
   }
@@ -268,8 +268,7 @@ rdach_gaussian <- function(Y, n_iter = 1500, burnin = 500) {
       L_store[s, , ]    <- L
       Omega             <- t(L) %*% diag(1/D) %*% L
       Omega_store[s, , ] <- Omega
-      kappa <- 1 / (1 + lam2 * tau2)
-      edge_freq <- edge_freq + (kappa < 0.5)
+      edge_freq <- edge_freq + (abs(L) > 0.10)
     }
   }
   list(L_mean = apply(L_store, c(2, 3), mean),
