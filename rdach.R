@@ -4,6 +4,7 @@
 ##  Authors: S. Nazari, M. Arashi, A. Sadeghkhani
 ###############################################################################
 
+
 suppressPackageStartupMessages({
   library(MASS)
   library(Matrix)
@@ -24,9 +25,9 @@ gen_dag <- function(p, prob_edge = 0.05, L_range = c(0.4, 0.9)) {
   for (j in 2:p) {
     for (k in 1:(j-1)) {
       if (runif(1) < prob_edge) {
-        sign  <- sample(c(-1, 1), 1)
-        magn  <- runif(1, L_range[1], L_range[2])
-        L[j, k] <- sign * magn
+        sgn  <- sample(c(-1, 1), 1)
+        magn <- runif(1, L_range[1], L_range[2])
+        L[j, k] <- sgn * magn
       }
     }
   }
@@ -64,74 +65,128 @@ sim_data <- function(n, dag, dist = "gaussian", nu = 4, contam_prop = 0,
 }
 
 ###############################################################################
+## 2b. Stable linear-solve helper
+##     Given a SPD matrix M and rhs vector m, returns mu = M^{-1} m and the
+##     Cholesky factor of M, using a jitter that scales with the diagonal
+##     magnitude so that the conditioning is uniformly bounded.
+###############################################################################
+
+solve_chol <- function(M, m, jitter_rel = 1e-6) {
+  d <- diag(M)
+  jitter <- max(jitter_rel * mean(d), 1e-8)
+  R <- tryCatch(chol(M + diag(jitter, nrow(M))),
+                error = function(e) NULL)
+  if (is.null(R)) {
+    ## last-resort: keep doubling jitter until chol succeeds
+    j <- jitter
+    repeat {
+      j <- j * 10
+      R <- tryCatch(chol(M + diag(j, nrow(M))), error = function(e) NULL)
+      if (!is.null(R) || j > 1) break
+    }
+    if (is.null(R)) stop("chol() failed even with large jitter")
+  }
+  mu <- backsolve(R, forwardsolve(t(R), m))
+  list(mu = mu, R = R)
+}
+
+###############################################################################
 ## 3. R-DACH Gibbs sampler
 ###############################################################################
 
 rdach_gibbs <- function(Y, n_iter = 1500, burnin = 500, nu = 4,
                         verbose = FALSE) {
   n <- nrow(Y); p <- ncol(Y)
+
+  ## --- warm-start L from row-wise OLS so the horseshoe sees a signal
   L <- diag(p)
   D <- rep(1, p)
-  lam2 <- matrix(1, p, p)    # local scales squared
-  eta  <- matrix(1, p, p)    # auxiliary
+  for (j in 2:p) {
+    idx_k <- seq_len(j - 1)
+    X <- Y[, idx_k, drop = FALSE]
+    fit_ols <- tryCatch(
+      solve(crossprod(X) + diag(1e-2, length(idx_k)),
+            crossprod(X, Y[, j])),
+      error = function(e) rep(0, length(idx_k))
+    )
+    L[j, idx_k] <- -as.numeric(fit_ols)
+    resid <- Y[, j] + X %*% L[j, idx_k]
+    D[j]  <- max(mean(resid^2), 1e-3)
+  }
+
+  lam2 <- matrix(1, p, p)
+  eta  <- matrix(1, p, p)
   tau2 <- 1; xi <- 1
-  omg  <- rep(1, n)          # scale mixture latent
+  omg  <- rep(1, n)
 
   alpha_d <- 1e-3; beta_d <- 1e-3
-  L_store <- array(0, dim = c(n_iter - burnin, p, p))
-  Omega_store <- array(0, dim = c(n_iter - burnin, p, p))
-  edge_freq <- matrix(0, p, p)
+  n_post  <- n_iter - burnin
+  L_store     <- array(0, dim = c(n_post, p, p))
+  Omega_store <- array(0, dim = c(n_post, p, p))
+  edge_freq   <- matrix(0, p, p)
 
   for (t in seq_len(n_iter)) {
 
     ## --- update L row by row, j = 2..p
     for (j in 2:p) {
-      idx_k <- seq_len(j - 1)
-      X <- Y[, idx_k, drop = FALSE]
-      WX <- X * sqrt(omg)
-      Lam_inv <- diag(1 / (tau2 * lam2[j, idx_k]), length(idx_k))
-      M <- crossprod(WX) + Lam_inv
-      Mchol <- chol(M + diag(1e-8, length(idx_k)))
-      m <- colSums(omg * Y[, j] * X)
-      mu_post <- -solve(M, m)
-      z <- rnorm(length(idx_k))
-      L_j <- mu_post + sqrt(D[j]) * backsolve(Mchol, z)
+      idx_k   <- seq_len(j - 1)
+      X       <- Y[, idx_k, drop = FALSE]
+      sqrt_w  <- sqrt(omg)
+      WX      <- X * sqrt_w
+      lam_loc <- pmax(tau2 * lam2[j, idx_k], 1e-8)
+      Lam_inv <- diag(1 / lam_loc, length(idx_k))
+      M       <- crossprod(WX) + Lam_inv
+      m       <- as.numeric(colSums(omg * Y[, j] * X))
+
+      sc <- solve_chol(M, m)
+      mu_post <- -sc$mu
+      R       <- sc$R                       # chol of (M + jitter)
+
+      z   <- rnorm(length(idx_k))
+      L_j <- mu_post + sqrt(D[j]) * backsolve(R, z)
       L[j, idx_k] <- L_j
 
       ## --- update d_j
-      r <- Y[, j] + X %*% L_j
-      d_rate <- (beta_d + sum(omg * r^2)) / 2
+      r       <- Y[, j] + X %*% L_j
+      d_rate  <- (beta_d + sum(omg * r^2)) / 2
       d_shape <- (n + alpha_d) / 2
-      D[j] <- 1 / rgamma(1, shape = d_shape, rate = d_rate)
+      D[j]    <- 1 / rgamma(1, shape = d_shape, rate = max(d_rate, 1e-8))
 
-      ## --- update local scales and auxiliaries (horseshoe via IG)
+      ## --- update local scales lam2 and auxiliaries eta (slice of horseshoe)
       for (kk in idx_k) {
-        lam2[j, kk] <- 1 / rgamma(1, shape = 1,
-                                  rate = 1/eta[j, kk] + L[j, kk]^2 / (2 * tau2))
-        eta[j, kk]  <- 1 / rgamma(1, shape = 1,
-                                  rate = 1 + 1/lam2[j, kk])
+        rate_lam <- 1/eta[j, kk] + L[j, kk]^2 / (2 * tau2)
+        lam2[j, kk] <- 1 / rgamma(1, shape = 1, rate = max(rate_lam, 1e-8))
+        lam2[j, kk] <- max(lam2[j, kk], 1e-8)
+        rate_eta <- 1 + 1/lam2[j, kk]
+        eta[j, kk]  <- 1 / rgamma(1, shape = 1, rate = max(rate_eta, 1e-8))
+        eta[j, kk]  <- max(eta[j, kk], 1e-8)
       }
     }
 
     ## --- update tau2 and xi
-    sumL2 <- sum(L[lower.tri(L)]^2 / lam2[lower.tri(lam2)])
+    lt   <- lower.tri(L)
+    sumL2 <- sum(L[lt]^2 / pmax(lam2[lt], 1e-8))
     n_off <- p * (p - 1) / 2
-    tau2 <- 1 / rgamma(1, shape = (n_off + 1) / 2,
-                       rate = 1/xi + 0.5 * sumL2)
-    xi <- 1 / rgamma(1, shape = 1, rate = 1 + 1/tau2)
+    tau2  <- 1 / rgamma(1, shape = (n_off + 1) / 2,
+                        rate = max(1/xi + 0.5 * sumL2, 1e-8))
+    tau2  <- max(tau2, 1e-8)
+    xi    <- 1 / rgamma(1, shape = 1, rate = 1 + 1/tau2)
+    xi    <- max(xi, 1e-8)
 
-    ## --- update mixing scales omega_i
-    R <- Y %*% t(L)
-    quad <- rowSums((R^2) %*% diag(1/D))
-    omg <- rgamma(n, shape = (nu + p) / 2,
-                  rate = (nu + quad) / 2)
+    ## --- update mixing scales omega_i (vectorised)
+    R_mat <- Y %*% t(L)                      # n x p
+    quad  <- as.numeric(R_mat^2 %*% (1/D))   # length n
+    omg   <- rgamma(n, shape = (nu + p) / 2,
+                    rate = pmax((nu + quad) / 2, 1e-8))
+    omg   <- pmax(omg, 1e-6)                 # keep WX from blowing up
 
     if (t > burnin) {
       s <- t - burnin
-      L_store[s, , ] <- L
-      Omega <- t(L) %*% diag(1/D) %*% L
+      L_store[s, , ]    <- L
+      Omega             <- t(L) %*% diag(1/D) %*% L
       Omega_store[s, , ] <- Omega
-      ## edge selection via horseshoe shrinkage factor
+      ## edge selection via horseshoe shrinkage factor kappa = 1/(1 + lam2*tau2)
+      ## small kappa <=> signal present
       kappa <- 1 / (1 + lam2 * tau2)
       edge_freq <- edge_freq + (kappa < 0.5)
     }
@@ -139,10 +194,10 @@ rdach_gibbs <- function(Y, n_iter = 1500, burnin = 500, nu = 4,
   }
 
   list(
-    L_mean   = apply(L_store, c(2, 3), mean),
+    L_mean     = apply(L_store, c(2, 3), mean),
     Omega_mean = apply(Omega_store, c(2, 3), mean),
-    edge_prob = edge_freq / (n_iter - burnin),
-    L_store = L_store
+    edge_prob  = edge_freq / n_post,
+    L_store    = L_store
   )
 }
 
@@ -151,49 +206,67 @@ rdach_gibbs <- function(Y, n_iter = 1500, burnin = 500, nu = 4,
 ###############################################################################
 
 rdach_gaussian <- function(Y, n_iter = 1500, burnin = 500) {
-  ## same as rdach_gibbs but with omg fixed to 1
   n <- nrow(Y); p <- ncol(Y)
   L <- diag(p); D <- rep(1, p)
+  for (j in 2:p) {
+    idx_k <- seq_len(j - 1)
+    X <- Y[, idx_k, drop = FALSE]
+    fit_ols <- tryCatch(
+      solve(crossprod(X) + diag(1e-2, length(idx_k)),
+            crossprod(X, Y[, j])),
+      error = function(e) rep(0, length(idx_k))
+    )
+    L[j, idx_k] <- -as.numeric(fit_ols)
+    resid <- Y[, j] + X %*% L[j, idx_k]
+    D[j]  <- max(mean(resid^2), 1e-3)
+  }
   lam2 <- matrix(1, p, p); eta <- matrix(1, p, p)
   tau2 <- 1; xi <- 1
   alpha_d <- 1e-3; beta_d <- 1e-3
-  L_store <- array(0, dim = c(n_iter - burnin, p, p))
-  Omega_store <- array(0, dim = c(n_iter - burnin, p, p))
-  edge_freq <- matrix(0, p, p)
+  n_post  <- n_iter - burnin
+  L_store     <- array(0, dim = c(n_post, p, p))
+  Omega_store <- array(0, dim = c(n_post, p, p))
+  edge_freq   <- matrix(0, p, p)
 
   for (t in seq_len(n_iter)) {
     for (j in 2:p) {
-      idx_k <- seq_len(j - 1)
-      X <- Y[, idx_k, drop = FALSE]
-      Lam_inv <- diag(1 / (tau2 * lam2[j, idx_k]), length(idx_k))
-      M <- crossprod(X) + Lam_inv
-      Mchol <- chol(M + diag(1e-8, length(idx_k)))
-      m <- colSums(Y[, j] * X)
-      mu_post <- -solve(M, m)
-      z <- rnorm(length(idx_k))
-      L_j <- mu_post + sqrt(D[j]) * backsolve(Mchol, z)
+      idx_k   <- seq_len(j - 1)
+      X       <- Y[, idx_k, drop = FALSE]
+      lam_loc <- pmax(tau2 * lam2[j, idx_k], 1e-8)
+      Lam_inv <- diag(1 / lam_loc, length(idx_k))
+      M       <- crossprod(X) + Lam_inv
+      m       <- as.numeric(crossprod(X, Y[, j]))
+      sc      <- solve_chol(M, m)
+      mu_post <- -sc$mu; R <- sc$R
+      z   <- rnorm(length(idx_k))
+      L_j <- mu_post + sqrt(D[j]) * backsolve(R, z)
       L[j, idx_k] <- L_j
-      r <- Y[, j] + X %*% L_j
-      d_rate <- (beta_d + sum(r^2)) / 2
+      r       <- Y[, j] + X %*% L_j
+      d_rate  <- (beta_d + sum(r^2)) / 2
       d_shape <- (n + alpha_d) / 2
-      D[j] <- 1 / rgamma(1, shape = d_shape, rate = d_rate)
+      D[j]    <- 1 / rgamma(1, shape = d_shape, rate = max(d_rate, 1e-8))
       for (kk in idx_k) {
-        lam2[j, kk] <- 1 / rgamma(1, shape = 1,
-                                  rate = 1/eta[j, kk] + L[j, kk]^2 / (2 * tau2))
-        eta[j, kk]  <- 1 / rgamma(1, shape = 1,
-                                  rate = 1 + 1/lam2[j, kk])
+        rate_lam <- 1/eta[j, kk] + L[j, kk]^2 / (2 * tau2)
+        lam2[j, kk] <- 1 / rgamma(1, shape = 1, rate = max(rate_lam, 1e-8))
+        lam2[j, kk] <- max(lam2[j, kk], 1e-8)
+        rate_eta <- 1 + 1/lam2[j, kk]
+        eta[j, kk]  <- 1 / rgamma(1, shape = 1, rate = max(rate_eta, 1e-8))
+        eta[j, kk]  <- max(eta[j, kk], 1e-8)
       }
     }
-    sumL2 <- sum(L[lower.tri(L)]^2 / lam2[lower.tri(lam2)])
+    lt    <- lower.tri(L)
+    sumL2 <- sum(L[lt]^2 / pmax(lam2[lt], 1e-8))
     n_off <- p * (p - 1) / 2
-    tau2 <- 1 / rgamma(1, shape = (n_off + 1) / 2,
-                       rate = 1/xi + 0.5 * sumL2)
-    xi <- 1 / rgamma(1, shape = 1, rate = 1 + 1/tau2)
+    tau2  <- 1 / rgamma(1, shape = (n_off + 1) / 2,
+                        rate = max(1/xi + 0.5 * sumL2, 1e-8))
+    tau2  <- max(tau2, 1e-8)
+    xi    <- 1 / rgamma(1, shape = 1, rate = 1 + 1/tau2)
+    xi    <- max(xi, 1e-8)
 
     if (t > burnin) {
       s <- t - burnin
-      L_store[s, , ] <- L
-      Omega <- t(L) %*% diag(1/D) %*% L
+      L_store[s, , ]    <- L
+      Omega             <- t(L) %*% diag(1/D) %*% L
       Omega_store[s, , ] <- Omega
       kappa <- 1 / (1 + lam2 * tau2)
       edge_freq <- edge_freq + (kappa < 0.5)
@@ -201,7 +274,7 @@ rdach_gaussian <- function(Y, n_iter = 1500, burnin = 500) {
   }
   list(L_mean = apply(L_store, c(2, 3), mean),
        Omega_mean = apply(Omega_store, c(2, 3), mean),
-       edge_prob = edge_freq / (n_iter - burnin))
+       edge_prob = edge_freq / n_post)
 }
 
 ###############################################################################
@@ -209,19 +282,23 @@ rdach_gaussian <- function(Y, n_iter = 1500, burnin = 500) {
 ###############################################################################
 
 eval_metrics <- function(fit, dag) {
-  true_edges <- (abs(dag$L) > 1e-6) & lower.tri(dag$L)
-  pred_edges <- (fit$edge_prob > 0.5) & lower.tri(fit$edge_prob)
+  p <- nrow(dag$L)
+  lt_mask    <- lower.tri(dag$L)
+  true_edges <- (abs(dag$L) > 1e-6) & lt_mask
+  pred_edges <- (fit$edge_prob > 0.5) & lt_mask
   TP <- sum(true_edges & pred_edges)
-  FP <- sum(!true_edges & pred_edges)
+  FP <- sum(!true_edges & pred_edges & lt_mask)
   FN <- sum(true_edges & !pred_edges)
-  TN <- sum(!true_edges & !pred_edges & lower.tri(dag$L))
+  TN <- sum(!true_edges & !pred_edges & lt_mask)
   tpr <- TP / max(TP + FN, 1)
   fpr <- FP / max(FP + TN, 1)
   f1  <- 2 * TP / max(2*TP + FP + FN, 1)
   err_L <- sqrt(sum((fit$L_mean - dag$L)^2))
   err_O <- sqrt(sum((fit$Omega_mean - dag$Omega)^2))
   op_O  <- max(svd(fit$Omega_mean - dag$Omega)$d)
-  list(TPR = tpr, FPR = fpr, F1 = f1, errL = err_L, errOmega = err_O, opOmega = op_O)
+  list(TPR = tpr, FPR = fpr, F1 = f1,
+       errL = err_L, errOmega = err_O, opOmega = op_O,
+       TP = TP, FP = FP)
 }
 
 ###############################################################################
@@ -260,9 +337,10 @@ run_simulation <- function() {
       opOmega = c(m$opOmega, mg$opOmega),
       time_s = c(elapsed, NA)
     )
-    cat(sprintf("Done %d/%d (n=%d, p=%d, dist=%s, c=%.2f, rep=%d)  RDACH F1=%.2f  Gauss F1=%.2f  t=%.1fs\n",
-                i, nrow(configs), cfg$n, cfg$p, cfg$dist, cfg$contam, cfg$rep,
-                m$F1, mg$F1, elapsed))
+    cat(sprintf(
+      "Done %d/%d (n=%d, p=%d, dist=%s, c=%.2f, rep=%d)  RDACH F1=%.2f  Gauss F1=%.2f  t=%.1fs\n",
+      i, nrow(configs), cfg$n, cfg$p, cfg$dist, cfg$contam, cfg$rep,
+      m$F1, mg$F1, elapsed))
   }
   do.call(rbind, results)
 }
